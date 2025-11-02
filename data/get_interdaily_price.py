@@ -1,98 +1,108 @@
-import requests
-import os
-from dotenv import load_dotenv
-load_dotenv()
+"""Download A-share intraday (60min) price data via efinance."""
+
+from __future__ import annotations
+
 import json
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Iterable, Optional
+import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.market_data import (
+    A_SHARE_DEFAULT_SYMBOLS,
+    ensure_symbol_with_suffix,
+    get_market_data_client,
+)
+
+DATA_DIR = Path(__file__).resolve().parent
+client = get_market_data_client()
 
 
-all_nasdaq_100_symbols = [
-    "NVDA", "MSFT", "AAPL", "GOOG", "GOOGL", "AMZN", "META", "AVGO", "TSLA",
-    "NFLX", "PLTR", "COST", "ASML", "AMD", "CSCO", "AZN", "TMUS", "MU", "LIN",
-    "PEP", "SHOP", "APP", "INTU", "AMAT", "LRCX", "PDD", "QCOM", "ARM", "INTC",
-    "BKNG", "AMGN", "TXN", "ISRG", "GILD", "KLAC", "PANW", "ADBE", "HON",
-    "CRWD", "CEG", "ADI", "ADP", "DASH", "CMCSA", "VRTX", "MELI", "SBUX",
-    "CDNS", "ORLY", "SNPS", "MSTR", "MDLZ", "ABNB", "MRVL", "CTAS", "TRI",
-    "MAR", "MNST", "CSX", "ADSK", "PYPL", "FTNT", "AEP", "WDAY", "REGN", "ROP",
-    "NXPI", "DDOG", "AXON", "ROST", "IDXX", "EA", "PCAR", "FAST", "EXC", "TTWO",
-    "XEL", "ZS", "PAYX", "WBD", "BKR", "CPRT", "CCEP", "FANG", "TEAM", "CHTR",
-    "KDP", "MCHP", "GEHC", "VRSK", "CTSH", "CSGP", "KHC", "ODFL", "DXCM", "TTD",
-    "ON", "BIIB", "LULU", "CDW", "GFS"
-]
-
-
-def update_json(data: dict, SYMBOL: str):
-    file_path = f'./daily_prices_{SYMBOL}.json'
-    
+def _coerce(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
     try:
-        if os.path.exists(file_path):
-            with open(file_path, 'r', encoding='utf-8') as f:
-                old_data = json.load(f)
-            
-            # 合并新旧的"Time Series (60min)"，新data优先（相同时间戳用新数据覆盖）
-            old_ts = old_data.get("Time Series (60min)", {})
-            new_ts = data.get("Time Series (60min)", {})
-            merged_ts = {**old_ts, **new_ts}  # 新数据覆盖旧数据中相同的时间戳
-            
-            # 创建新的数据字典，避免直接修改传入的data
-            merged_data = data.copy()
-            merged_data["Time Series (60min)"] = merged_ts
-            
-            # 如果新数据没有Meta Data，保留旧的Meta Data
-            if "Meta Data" not in merged_data and "Meta Data" in old_data:
-                merged_data["Meta Data"] = old_data["Meta Data"]
-            
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(merged_data, f, ensure_ascii=False, indent=4)
-        else:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-        
-        # QQQ 特殊处理：同时保存到另一个文件
-        if SYMBOL == "QQQ":
-            file_path_qqq = f'./Adaily_prices_{SYMBOL}.json'
-            if os.path.exists(file_path_qqq):
-                with open(file_path_qqq, 'r', encoding='utf-8') as f:
-                    old_data = json.load(f)
-                old_ts = old_data.get("Time Series (60min)", {})
-                new_ts = data.get("Time Series (60min)", {})
-                merged_ts = {**old_ts, **new_ts}
-                merged_data = data.copy()
-                merged_data["Time Series (60min)"] = merged_ts
-                if "Meta Data" not in merged_data and "Meta Data" in old_data:
-                    merged_data["Meta Data"] = old_data["Meta Data"]
-                with open(file_path_qqq, 'w', encoding='utf-8') as f:
-                    json.dump(merged_data, f, ensure_ascii=False, indent=4)
-            else:
-                with open(file_path_qqq, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=4)
-                    
-    except (IOError, json.JSONDecodeError, KeyError) as e:
-        print(f"Error when update {SYMBOL}: {e}")
-        raise
-         
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
+def build_intraday_payload(symbol: str) -> Dict[str, Dict[str, Dict[str, Optional[float]]]]:
+    records = client.get_quote_history(symbol, klt=60)
+    if not records:
+        return {}
+
+    series: Dict[str, Dict[str, Optional[float]]] = {}
+    last_refreshed: Optional[str] = None
+
+    for record in records:
+        timestamp = record.get("time")
+        if not timestamp:
+            continue
+        bar = {
+            "1. buy price": _coerce(record.get("open")),
+            "2. high": _coerce(record.get("high")),
+            "3. low": _coerce(record.get("low")),
+            "4. sell price": _coerce(record.get("close")),
+            "5. volume": _coerce(record.get("volume")),
+        }
+        series[timestamp] = bar
+        if last_refreshed is None or timestamp > last_refreshed:
+            last_refreshed = timestamp
+
+    meta = {
+        "1. Information": "Intraday (60min) prices - efinance",
+        "2. Symbol": ensure_symbol_with_suffix(symbol),
+        "3. Last Refreshed": last_refreshed,
+        "4. Interval": "60min",
+        "5. Time Zone": "Asia/Shanghai",
+        "6. Data Source": "efinance",
+        "7. Downloaded At": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    ordered_series = dict(sorted(series.items()))
+    return {"Meta Data": meta, "Time Series (60min)": ordered_series}
 
 
-def get_daily_price(SYMBOL: str):
-    # FUNCTION = "TIME_SERIES_DAILY"
-    FUNCTION = "TIME_SERIES_INTRADAY"
-    INTERVAL = "60min"
-    OUTPUTSIZE = 'full'
-    APIKEY = os.getenv("ALPHAADVANTAGE_API_KEY")
-    url = f'https://www.alphavantage.co/query?function={FUNCTION}&symbol={SYMBOL}&interval={INTERVAL}&outputsize={OUTPUTSIZE}&entitlement=delayed&extended_hours=false&apikey={APIKEY}'
-    r = requests.get(url)
-    data = r.json()
-    print(data)
-    if data.get('Note') is not None or data.get('Information') is not None:
-        print(f"Error")
+def update_intraday(symbol: str) -> None:
+    payload = build_intraday_payload(symbol)
+    if not payload:
+        print(f"⚠️  No intraday data retrieved for {symbol}")
         return
-    update_json(data, SYMBOL)
 
+    filename = f"daily_prices_{ensure_symbol_with_suffix(symbol)}.json"
+    file_path = DATA_DIR / filename
+
+    if file_path.exists():
+        with file_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = {"Meta Data": payload.get("Meta Data", {})}
+
+    data["Time Series (60min)"] = payload.get("Time Series (60min)", {})
+    # Ensure Meta Data contains latest refresh information for intraday
+    data.setdefault("Meta Data", {}).update({
+        "2. Symbol": ensure_symbol_with_suffix(symbol),
+        "Last Intraday Update": payload["Meta Data"].get("3. Last Refreshed"),
+        "Intraday Interval": "60min",
+    })
+
+    with file_path.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+    print(f"✅ Updated intraday data for {symbol} -> {file_path}")
+
+
+def download_symbols(symbols: Iterable[str]) -> None:
+    for symbol in symbols:
+        try:
+            update_intraday(symbol)
+        except Exception as exc:  # pragma: no cover - network dependent
+            print(f"❌ Failed to update intraday data for {symbol}: {exc}")
 
 
 if __name__ == "__main__":
-    for symbol in all_nasdaq_100_symbols:
-        get_daily_price(symbol)
-
-    get_daily_price("QQQ")
+    download_symbols(A_SHARE_DEFAULT_SYMBOLS)

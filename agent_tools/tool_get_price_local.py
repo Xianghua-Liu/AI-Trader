@@ -1,7 +1,7 @@
 from pathlib import Path
 import json
 from datetime import datetime
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from fastmcp import FastMCP
 import os
 import sys
@@ -16,6 +16,55 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from tools.general_tools import get_config_value
+from tools.market_data.symbols import ensure_symbol_with_suffix
+from tools.market_data.efinance_client import get_market_data_client
+
+market_client = get_market_data_client()
+
+
+def _sanitize_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_market_response(symbol: str, timestamp: str, source: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    open_price = _sanitize_float(source.get("open"))
+    high_price = _sanitize_float(source.get("high"))
+    low_price = _sanitize_float(source.get("low"))
+    close_candidate = source.get("close")
+    if close_candidate is None:
+        close_candidate = source.get("4. sell price")
+    if close_candidate is None:
+        close_candidate = source.get("sell_price")
+    if close_candidate is None:
+        close_candidate = source.get("latest")
+    close_price = _sanitize_float(close_candidate)
+    volume = _sanitize_float(source.get("volume"))
+    amount = _sanitize_float(source.get("amount"))
+
+    if open_price is None and close_price is None:
+        return None
+
+    ohlcv: Dict[str, Optional[float]] = {
+        "open": open_price,
+        "high": high_price,
+        "low": low_price,
+        "close": close_price,
+        "volume": volume,
+    }
+    if amount is not None:
+        ohlcv["amount"] = amount
+
+    return {
+        "symbol": symbol,
+        "date": timestamp,
+        "ohlcv": ohlcv,
+    }
+
 
 def _workspace_data_path(filename: str) -> Path:
     base_dir = Path(__file__).resolve().parents[1]
@@ -82,12 +131,33 @@ def get_price_local_daily(symbol: str, date: str) -> Dict[str, Any]:
     Returns:
         Dictionary containing symbol, date and ohlcv data.
     """
-    filename = "merged.jsonl"
     try:
         _validate_date_daily(date)
     except ValueError as e:
         return {"error": str(e), "symbol": symbol, "date": date}
 
+    symbol = ensure_symbol_with_suffix(symbol)
+
+    today_real = datetime.now().strftime("%Y-%m-%d")
+    market_result: Optional[Dict[str, Any]] = None
+
+    if date == today_real:
+        quote = market_client.get_realtime_quote(symbol)
+        if quote:
+            market_result = _build_market_response(symbol, date, quote)
+
+    if market_result is None:
+        try:
+            bar = market_client.get_daily_bar(symbol, date)
+        except Exception:
+            bar = None
+        if bar:
+            market_result = _build_market_response(symbol, date, bar)
+
+    if market_result:
+        return market_result
+
+    filename = "merged.jsonl"
     data_path = _workspace_data_path(filename)
     if not data_path.exists():
         return {"error": f"Data file not found: {data_path}", "symbol": symbol, "date": date}
@@ -148,12 +218,25 @@ def get_price_local_hourly(symbol: str, date: str) -> Dict[str, Any]:
     Returns:
         Dictionary containing symbol, date and ohlcv data.
     """
-    filename = "merged.jsonl"
     try:
         _validate_date_hourly(date)
     except ValueError as e:
         return {"error": str(e), "symbol": symbol, "date": date}
 
+    symbol = ensure_symbol_with_suffix(symbol)
+
+    market_result: Optional[Dict[str, Any]] = None
+    try:
+        bar = market_client.get_minute_bar(symbol, date)
+    except Exception:
+        bar = None
+    if bar:
+        market_result = _build_market_response(symbol, date, bar)
+
+    if market_result:
+        return market_result
+
+    filename = "merged.jsonl"
     data_path = _workspace_data_path(filename)
     if not data_path.exists():
         return {"error": f"Data file not found: {data_path}", "symbol": symbol, "date": date}

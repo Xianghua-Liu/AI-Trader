@@ -18,9 +18,11 @@ from tools.price_tools import (
     get_yesterday_open_and_close_price,
     get_today_init_position,
     get_latest_position,
-    all_nasdaq_100_symbols
 )
+from tools.market_data.symbols import A_SHARE_DEFAULT_SYMBOLS
 from tools.general_tools import get_config_value
+
+ALL_A_SHARE_SYMBOLS = A_SHARE_DEFAULT_SYMBOLS
 
 
 def calculate_portfolio_value(positions: Dict[str, float], prices: Dict[str, Optional[float]], cash: float = 0.0) -> float:
@@ -173,7 +175,7 @@ def get_daily_portfolio_values(signature: str, start_date: Optional[str] = None,
         
         # Get daily prices
         daily_prices = {}
-        for symbol in all_nasdaq_100_symbols:
+        for symbol in ALL_A_SHARE_SYMBOLS:
             if symbol in price_data:
                 symbol_prices = price_data[symbol]
                 if date in symbol_prices:

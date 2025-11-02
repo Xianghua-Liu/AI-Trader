@@ -10,7 +10,7 @@ load_dotenv()
 
 # Import tools and prompts
 from tools.general_tools import write_config_value
-from prompts.agent_prompt import all_nasdaq_100_symbols
+from tools.market_data.symbols import A_SHARE_DEFAULT_SYMBOLS
 
 
 # Agent class mapping table - for dynamic import and instantiation
@@ -136,8 +136,8 @@ async def _run_model_in_current_process(AgentClass, model_config, INIT_DATE, END
         agent = AgentClass(
             signature=signature,
             basemodel=basemodel,
-            stock_symbols=all_nasdaq_100_symbols,
-            log_path=log_path,
+            stock_symbols=A_SHARE_DEFAULT_SYMBOLS,
+
             openai_base_url=openai_base_url,
             openai_api_key=openai_api_key,
             max_steps=max_steps,

@@ -4,13 +4,18 @@ import os
 from typing import Dict, List, Optional, Any
 import fcntl
 from pathlib import Path
+from datetime import datetime
 # Add project root directory to Python path
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 from tools.price_tools import get_yesterday_date, get_open_prices, get_yesterday_open_and_close_price, get_latest_position, get_yesterday_profit
 import json
 from tools.general_tools import get_config_value,write_config_value
+from tools.market_data.calendar import is_trading_hours
+from tools.market_data.symbols import ensure_symbol_with_suffix
+from tools.market_data.efinance_client import get_market_data_client
 mcp = FastMCP("TradeTools")
+market_client = get_market_data_client()
 
 
 def _position_lock(signature: str):
@@ -32,6 +37,51 @@ def _position_lock(signature: str):
                 self._fh.close()
     return _Lock(signature)
 
+
+def _is_live_trading(today_date: Optional[str]) -> bool:
+    if not today_date:
+        return True
+    try:
+        simulated_date = datetime.strptime(today_date, "%Y-%m-%d").date()
+    except ValueError:
+        return True
+    return simulated_date == datetime.now().date()
+
+
+def _check_trading_window(today_date: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not _is_live_trading(today_date):
+        return None
+    if is_trading_hours():
+        return None
+    return {
+        "error": "Market is currently closed. Orders can only be sent during A-share trading hours (09:30-11:30, 13:00-15:00).",
+        "date": today_date,
+    }
+
+
+def _check_price_limits(action: str, symbol: str, quote: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    data = quote or market_client.get_realtime_quote(symbol)
+    if not data:
+        return None
+    change_percent = data.get("change_percent")
+    if change_percent is None:
+        return None
+    try:
+        change_percent = float(change_percent)
+    except (TypeError, ValueError):
+        return None
+    limit_threshold = 9.5
+    if action == "buy" and change_percent >= limit_threshold:
+        return {
+            "error": f"{symbol} has reached limit-up ({change_percent:.2f}%). Buy orders are restricted.",
+            "symbol": symbol,
+        }
+    if action == "sell" and change_percent <= -limit_threshold:
+        return {
+            "error": f"{symbol} has reached limit-down ({change_percent:.2f}%). Sell orders are restricted.",
+            "symbol": symbol,
+        }
+    return None
 
 
 @mcp.tool()
@@ -68,8 +118,17 @@ def buy(symbol: str, amount: int) -> Dict[str, Any]:
     if signature is None:
         raise ValueError("SIGNATURE environment variable is not set")
     
+    symbol = ensure_symbol_with_suffix(symbol)
+    if amount <= 0:
+        return {"error": "Amount must be positive.", "symbol": symbol, "amount": amount}
+    
     # Get current trading date from environment variable
     today_date = get_config_value("TODAY_DATE")
+    
+    trading_window_error = _check_trading_window(today_date)
+    if trading_window_error:
+        trading_window_error["symbol"] = symbol
+        return trading_window_error
     
     # Step 2: Get current latest position and operation ID
     # get_latest_position returns two values: position dictionary and current maximum operation ID
@@ -82,14 +141,31 @@ def buy(symbol: str, amount: int) -> Dict[str, Any]:
             print(e)
             print(today_date, signature)
             return {"error": f"Failed to load latest position: {e}", "symbol": symbol, "date": today_date}
-    # Step 3: Get stock opening price for the day
-    # Use get_open_prices function to get the opening price of specified stock for the day
-    # If stock symbol does not exist or price data is missing, KeyError exception will be raised
+    # Step 3: Determine execution price (real-time for live trading, otherwise opening price)
+    live_mode = _is_live_trading(today_date)
+    quote: Optional[Dict[str, Any]] = None
+
+    if live_mode:
+        quote = market_client.get_realtime_quote(symbol)
+        if not quote or quote.get("latest") is None:
+            return {"error": f"Realtime quote unavailable for {symbol}.", "symbol": symbol, "date": today_date}
+        limit_error = _check_price_limits("buy", symbol, quote)
+        if limit_error:
+            limit_error["date"] = today_date
+            return limit_error
+        this_symbol_price = quote.get("latest")
+    else:
+        try:
+            this_symbol_price = get_open_prices(today_date, [symbol])[f'{symbol}_price']
+        except KeyError:
+            return {"error": f"Symbol {symbol} not found! This action will not be allowed.", "symbol": symbol, "date": today_date}
+
+    if this_symbol_price is None:
+        return {"error": f"Price unavailable for {symbol}.", "symbol": symbol, "date": today_date}
     try:
-        this_symbol_price = get_open_prices(today_date, [symbol])[f'{symbol}_price']
-    except KeyError:
-        # Stock symbol does not exist or price data is missing, return error message
-        return {"error": f"Symbol {symbol} not found! This action will not be allowed.", "symbol": symbol, "date": today_date}
+        this_symbol_price = float(this_symbol_price)
+    except (TypeError, ValueError):
+        return {"error": f"Invalid price data for {symbol}: {this_symbol_price}", "symbol": symbol, "date": today_date}
 
     # Step 4: Validate buy conditions
     # Calculate cash required for purchase: stock price × buy quantity
@@ -111,6 +187,7 @@ def buy(symbol: str, amount: int) -> Dict[str, Any]:
         new_position["CASH"] = cash_left
         
         # Increase stock position quantity
+        new_position.setdefault(symbol, 0)
         new_position[symbol] += amount
         
         # Step 6: Record transaction to position.jsonl file
@@ -163,8 +240,17 @@ def sell(symbol: str, amount: int) -> Dict[str, Any]:
     if signature is None:
         raise ValueError("SIGNATURE environment variable is not set")
     
+    symbol = ensure_symbol_with_suffix(symbol)
+    if amount <= 0:
+        return {"error": "Amount must be positive.", "symbol": symbol, "amount": amount}
+    
     # Get current trading date from environment variable
     today_date = get_config_value("TODAY_DATE")
+    
+    trading_window_error = _check_trading_window(today_date)
+    if trading_window_error:
+        trading_window_error["symbol"] = symbol
+        return trading_window_error
     
     # Step 2: Get current latest position and operation ID under lock
     # get_latest_position returns two values: position dictionary and current maximum operation ID
@@ -172,14 +258,31 @@ def sell(symbol: str, amount: int) -> Dict[str, Any]:
     with _position_lock(signature):
         current_position, current_action_id = get_latest_position(today_date, signature)
     
-    # Step 3: Get stock opening price for the day
-    # Use get_open_prices function to get the opening price of specified stock for the day
-    # If stock symbol does not exist or price data is missing, KeyError exception will be raised
+    # Step 3: Determine execution price (real-time for live trading, otherwise opening price)
+    live_mode = _is_live_trading(today_date)
+    quote: Optional[Dict[str, Any]] = None
+
+    if live_mode:
+        quote = market_client.get_realtime_quote(symbol)
+        if not quote or quote.get("latest") is None:
+            return {"error": f"Realtime quote unavailable for {symbol}.", "symbol": symbol, "date": today_date}
+        limit_error = _check_price_limits("sell", symbol, quote)
+        if limit_error:
+            limit_error["date"] = today_date
+            return limit_error
+        this_symbol_price = quote.get("latest")
+    else:
+        try:
+            this_symbol_price = get_open_prices(today_date, [symbol])[f'{symbol}_price']
+        except KeyError:
+            return {"error": f"Symbol {symbol} not found! This action will not be allowed.", "symbol": symbol, "date": today_date}
+
+    if this_symbol_price is None:
+        return {"error": f"Price unavailable for {symbol}.", "symbol": symbol, "date": today_date}
     try:
-        this_symbol_price = get_open_prices(today_date, [symbol])[f'{symbol}_price']
-    except KeyError:
-        # Stock symbol does not exist or price data is missing, return error message
-        return {"error": f"Symbol {symbol} not found! This action will not be allowed.", "symbol": symbol, "date": today_date}
+        this_symbol_price = float(this_symbol_price)
+    except (TypeError, ValueError):
+        return {"error": f"Invalid price data for {symbol}: {this_symbol_price}", "symbol": symbol, "date": today_date}
 
     # Step 4: Validate sell conditions
     # Check if holding this stock

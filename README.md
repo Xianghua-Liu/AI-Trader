@@ -247,7 +247,7 @@ OPENAI_API_BASE=https://your-openai-proxy.com/v1
 OPENAI_API_KEY=your_openai_key
 
 # 📊 Data Source Configuration
-ALPHAADVANTAGE_API_KEY=your_alpha_vantage_key
+# efinance uses public endpoints and does not require an API key
 JINA_API_KEY=your_jina_api_key
 
 # ⚙️ System Configuration
@@ -269,7 +269,7 @@ AGENT_MAX_STEP=30             # Maximum reasoning steps
 pip install -r requirements.txt
 
 # Or manually install core dependencies
-pip install langchain langchain-openai langchain-mcp-adapters fastmcp python-dotenv requests numpy pandas
+pip install langchain langchain-openai langchain-mcp-adapters fastmcp python-dotenv requests numpy pandas efinance
 ```
 
 ## 🎮 Running Guide
@@ -277,11 +277,14 @@ pip install langchain langchain-openai langchain-mcp-adapters fastmcp python-dot
 ### 📊 Step 1: Data Preparation (`./fresh_data.sh`)
 
 ```bash
-# 📈 Get NASDAQ 100 stock data
+# 📈 Fetch A-share (沪深主板/创业板) daily OHLCV data via efinance
 cd data
 python get_daily_price.py
 
-# 🔄 Merge data into unified format
+# ⏱️ (Optional) Fetch 60-minute intraday data for live trading context
+python get_interdaily_price.py
+
+# 🔄 Merge data into unified format for local tool access
 python merge_jsonl.py
 ```
 

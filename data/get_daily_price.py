@@ -1,45 +1,94 @@
-import requests
-import os
-from dotenv import load_dotenv
-load_dotenv()
+"""Download A-share daily price data via efinance and store locally."""
+
+from __future__ import annotations
+
 import json
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Iterable, Optional
+import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.market_data import (
+    A_SHARE_DEFAULT_SYMBOLS,
+    ensure_symbol_with_suffix,
+    get_market_data_client,
+)
+
+DATA_DIR = Path(__file__).resolve().parent
+client = get_market_data_client()
 
 
-all_nasdaq_100_symbols = [
-    "NVDA", "MSFT", "AAPL", "GOOG", "GOOGL", "AMZN", "META", "AVGO", "TSLA",
-    "NFLX", "PLTR", "COST", "ASML", "AMD", "CSCO", "AZN", "TMUS", "MU", "LIN",
-    "PEP", "SHOP", "APP", "INTU", "AMAT", "LRCX", "PDD", "QCOM", "ARM", "INTC",
-    "BKNG", "AMGN", "TXN", "ISRG", "GILD", "KLAC", "PANW", "ADBE", "HON",
-    "CRWD", "CEG", "ADI", "ADP", "DASH", "CMCSA", "VRTX", "MELI", "SBUX",
-    "CDNS", "ORLY", "SNPS", "MSTR", "MDLZ", "ABNB", "MRVL", "CTAS", "TRI",
-    "MAR", "MNST", "CSX", "ADSK", "PYPL", "FTNT", "AEP", "WDAY", "REGN", "ROP",
-    "NXPI", "DDOG", "AXON", "ROST", "IDXX", "EA", "PCAR", "FAST", "EXC", "TTWO",
-    "XEL", "ZS", "PAYX", "WBD", "BKR", "CPRT", "CCEP", "FANG", "TEAM", "CHTR",
-    "KDP", "MCHP", "GEHC", "VRSK", "CTSH", "CSGP", "KHC", "ODFL", "DXCM", "TTD",
-    "ON", "BIIB", "LULU", "CDW", "GFS"
-]
+def _coerce(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
-def get_daily_price(SYMBOL: str):
-    FUNCTION = "TIME_SERIES_DAILY"
-    OUTPUTSIZE = 'compact'
-    APIKEY = os.getenv("ALPHAADVANTAGE_API_KEY")
-    url = f'https://www.alphavantage.co/query?function={FUNCTION}&symbol={SYMBOL}&outputsize={OUTPUTSIZE}&apikey={APIKEY}'
-    r = requests.get(url)
-    data = r.json()
-    print(data)
-    if data.get('Note') is not None or data.get('Information') is not None:
-        print(f"Error")
+
+def build_daily_payload(symbol: str) -> Dict[str, Dict[str, Dict[str, Optional[float]]]]:
+    records = client.get_quote_history(symbol, klt=101)
+    if not records:
+        return {}
+
+    time_series: Dict[str, Dict[str, Optional[float]]] = {}
+    last_refreshed: Optional[str] = None
+
+    for record in records:
+        date = record.get("date")
+        if not date:
+            continue
+        bar = {
+            "1. buy price": _coerce(record.get("open")),
+            "2. high": _coerce(record.get("high")),
+            "3. low": _coerce(record.get("low")),
+            "4. sell price": _coerce(record.get("close")),
+            "5. volume": _coerce(record.get("volume")),
+        }
+        time_series[date] = bar
+        if last_refreshed is None or date > last_refreshed:
+            last_refreshed = date
+
+    meta = {
+        "1. Information": "Daily Prices (buy price, high, low, sell price) and Volumes - efinance",
+        "2. Symbol": ensure_symbol_with_suffix(symbol),
+        "3. Last Refreshed": last_refreshed,
+        "4. Output Format": "JSON",
+        "5. Time Zone": "Asia/Shanghai",
+        "6. Data Source": "efinance",
+        "7. Downloaded At": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    # Sort by date ascending for readability
+    ordered_series = dict(sorted(time_series.items()))
+    return {"Meta Data": meta, "Time Series (Daily)": ordered_series}
+
+
+def save_daily(symbol: str) -> None:
+    payload = build_daily_payload(symbol)
+    if not payload:
+        print(f"⚠️  No data retrieved for {symbol}")
         return
-    with open(f'./daily_prices_{SYMBOL}.json', 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-    if SYMBOL == "QQQ":
-        with open(f'./Adaily_prices_{SYMBOL}.json', 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
 
+    filename = f"daily_prices_{ensure_symbol_with_suffix(symbol)}.json"
+    file_path = DATA_DIR / filename
+    with file_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=4)
+    print(f"✅ Saved {symbol} daily prices to {file_path}")
+
+
+def download_symbols(symbols: Iterable[str]) -> None:
+    for symbol in symbols:
+        try:
+            save_daily(symbol)
+        except Exception as exc:  # pragma: no cover - network dependent
+            print(f"❌ Failed to download {symbol}: {exc}")
 
 
 if __name__ == "__main__":
-    for symbol in all_nasdaq_100_symbols:
-        get_daily_price(symbol)
-
-    get_daily_price("QQQ")
+    download_symbols(A_SHARE_DEFAULT_SYMBOLS)
