@@ -2,3 +2,6 @@ langchain==1.0.2
 langchain-openai==1.0.1
 langchain-mcp-adapters>=0.1.0
 fastmcp==2.12.5
+efinance>=0.5.9
+pandas>=2.2.0
+numpy>=1.24.0
